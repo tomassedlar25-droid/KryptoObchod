@@ -18,7 +18,7 @@ import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
-class KucoinException(message: String) : Exception(message)
+class KucoinException(message: String, val code: String = "") : Exception(message)
 
 /** Poznámka, kterou bot dává svým stop příkazům, aby je odlišil od tvých. */
 const val BOT_STOP_REMARK = "bot-sl"
@@ -30,6 +30,8 @@ data class OrderDetail(
     val dealFunds: BigDecimal,
     val active: Boolean = false,
     val createdAt: Long = 0L,
+    val fee: BigDecimal = BigDecimal.ZERO,
+    val feeCurrency: String = "",
 )
 
 /** Stop příkaz, který na burze čeká na spuštění. */
@@ -108,7 +110,7 @@ class KucoinApi(private val baseUrl: String, private val creds: Credentials?) {
             throw KucoinException("Neočekávaná odpověď serveru (HTTP $httpCode).")
         }
         val code = json.optString("code")
-        if (code != "200000") throw KucoinException(explain(code, json.optString("msg")))
+        if (code != "200000") throw KucoinException(explain(code, json.optString("msg")), code)
         if (json.isNull("data")) null else json.get("data")
     }
 
@@ -121,6 +123,7 @@ class KucoinApi(private val baseUrl: String, private val creds: Credentials?) {
         "400007" -> "API klíč nemá potřebné oprávnění (zapni u klíče Spot Trading)."
         "200004" -> "Na účtu není dost prostředků."
         "429000" -> "Příliš mnoho požadavků, zkus to za chvíli."
+        "600004" -> "Tento pár KuCoin ve tvém regionu neumožňuje obchodovat."
         else -> "KuCoin: $msg ($code)"
     }
 
@@ -201,6 +204,8 @@ class KucoinApi(private val baseUrl: String, private val creds: Credentials?) {
             dealFunds = o.dec("dealFunds") ?: BigDecimal.ZERO,
             active = o.optBoolean("active", false),
             createdAt = o.optLong("createdAt"),
+            fee = o.dec("fee") ?: BigDecimal.ZERO,
+            feeCurrency = o.optString("feeCurrency"),
         )
     }
 

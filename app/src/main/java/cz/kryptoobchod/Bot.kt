@@ -147,6 +147,7 @@ object Bot {
     private var symbolsRegion = ""
     private val cooldowns = HashMap<String, Long>()
     private val stopRetryAt = HashMap<String, Long>() // po neúspěchu zkusit stop znovu nejdřív za 10 min
+    private val restricted = HashMap<String, Long>()  // páry nedostupné v regionu (600004) -> do kdy přeskočit
     private var reconciled = false                    // úklid starých stop příkazů po spuštění
     private var guardLoggedUntil = 0L
 
@@ -361,7 +362,8 @@ object Bot {
             } else if (positions.size < cfg.maxPositions) {
                 val now = System.currentTimeMillis()
                 val candidates = gainers.filter { g ->
-                    positions.none { it.symbol == g.symbol } && (cooldowns[g.symbol] ?: 0L) < now
+                    positions.none { it.symbol == g.symbol } && (cooldowns[g.symbol] ?: 0L) < now &&
+                        (restricted[g.symbol] ?: 0L) < now
                 }
                 if (candidates.isNotEmpty()) {
                     val maxOrder = s.getPlain("maxOrder")?.toDec() ?: BigDecimal("100")
@@ -377,7 +379,16 @@ object Bot {
                             addLog("Nedostatek ${cfg.quote} na nákup (volných ${fmt(free)}).", dedupe = true)
                             break
                         }
-                        if (buyInternal(api, g)) free -= cfg.amount
+                        try {
+                            if (buyInternal(api, g)) free -= cfg.amount
+                        } catch (e: KucoinException) {
+                            if (e.code == "600004") {
+                                restricted[g.symbol] = now + 24 * 3_600_000L
+                                addLog("${g.symbol.substringBefore("-")}: ve tvém regionu nejde obchodovat – 24 h ho přeskakuji.")
+                                continue
+                            }
+                            throw e
+                        }
                     }
                 }
             }
@@ -548,15 +559,32 @@ object Bot {
         val funds = cfg.amount.roundDown(info.quoteIncrement)
         val minFunds = info.minFunds
         if (minFunds != null && funds < minFunds) return false
+        // Musí zbýt dost na stop loss: množství i hodnota při stop ceně nad minimem burzy
+        val lastPx = g.last
+        if (lastPx != null && lastPx.signum() > 0) {
+            val estSize = funds.divide(lastPx, 12, RoundingMode.DOWN).multiply(BigDecimal("0.995"))
+            val atStop = funds.multiply(BigDecimal.ONE - cfg.stopLossPct.movePointLeft(2))
+            if (estSize < info.baseMinSize || (minFunds != null && atStop < minFunds)) {
+                addLog("${info.base}: částka ${cfg.amount.plain()} je na tento coin moc malá (nešel by stop loss) – přeskakuji.", dedupe = true)
+                return false
+            }
+        }
 
         val orderId = api.placeOrder(
             PreparedOrder(g.symbol, "buy", "market", size = null, funds = funds.plain(), price = null, summary = "", warning = null)
         )
         val detail = waitDetail(api, orderId, g.symbol)
         val last = g.last ?: BigDecimal.ONE
-        val size = detail?.dealSize?.takeIf { it.signum() > 0 }
+        var size = detail?.dealSize?.takeIf { it.signum() > 0 }
             ?: funds.divide(last, 12, RoundingMode.DOWN).roundDown(info.baseIncrement)
-        val cost = detail?.dealFunds?.takeIf { it.signum() > 0 } ?: funds
+        var cost = detail?.dealFunds?.takeIf { it.signum() > 0 } ?: funds
+        // Poplatek patří do nákladů (v USDT), případně snižuje koupené množství (v coinu)
+        if (detail != null && detail.fee.signum() > 0) {
+            when (detail.feeCurrency) {
+                info.quote -> cost += detail.fee
+                info.base -> size -= detail.fee
+            }
+        }
         if (size.signum() <= 0) {
             addLog("Nákup ${info.base} se neprovedl.")
             return false
@@ -614,8 +642,10 @@ object Bot {
             PreparedOrder(p.symbol, "sell", "market", size = size.plain(), funds = null, price = null, summary = "", warning = null)
         )
         val detail = waitDetail(api, orderId, p.symbol)
-        val proceeds = detail?.dealFunds?.takeIf { it.signum() > 0 }
-        val exit = detail?.dealSize?.takeIf { it.signum() > 0 }?.let { proceeds?.divide(it, 12, RoundingMode.HALF_UP) }
+        val gross = detail?.dealFunds?.takeIf { it.signum() > 0 }
+        val exit = detail?.dealSize?.takeIf { it.signum() > 0 }?.let { gross?.divide(it, 12, RoundingMode.HALF_UP) }
+        // Výsledek po poplatku
+        val proceeds = if (gross != null && detail.feeCurrency == p.quote) gross - detail.fee else gross
         if (size < p.size.multiply(BigDecimal("0.98"))) {
             addLog("${p.base}: prodáno jen ${fmt(size)} z ${fmt(p.size)} – zbytek zkontroluj v KuCoinu.")
         }
