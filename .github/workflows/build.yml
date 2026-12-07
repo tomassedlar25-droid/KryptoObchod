@@ -20,6 +20,20 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      - name: Připravit podepisovací klíč
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/stable.jks"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/stable.jks" >> "$GITHUB_ENV"
+          elif [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            echo "::error::Chybí tajemství KEYSTORE_BASE64 – bez něj by nová verze nešla nainstalovat přes starou."
+            exit 1
+          else
+            echo "::warning::Tajemství KEYSTORE_BASE64 chybí, sestavuji s dočasným klíčem (jen na zkoušku)."
+          fi
+
       - name: Sestavit aplikaci
         run: |
           chmod +x gradlew

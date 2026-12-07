@@ -12,11 +12,28 @@ android {
         applicationId = "cz.kryptoobchod"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
+    }
+
+    // Stálý podpis: na GitHubu se klíč bere z tajemství KEYSTORE_BASE64 (viz build.yml),
+    // aby šla každá nová verze nainstalovat přes starou a data v telefonu zůstala.
+    val stableKeystore = System.getenv("KEYSTORE_FILE")?.let { file(it) }?.takeIf { it.exists() }
+    signingConfigs {
+        if (stableKeystore != null) {
+            create("stable") {
+                storeFile = stableKeystore
+                storePassword = "kryptoobchod-ks"
+                keyAlias = "kryptoobchod"
+                keyPassword = "kryptoobchod-ks"
+            }
+        }
     }
 
     buildTypes {
+        debug {
+            if (stableKeystore != null) signingConfig = signingConfigs.getByName("stable")
+        }
         release {
             isMinifyEnabled = false
             // Pro jednoduchost se release podepisuje debug klíčem (jen pro vlastní použití)

@@ -4,3 +4,7 @@ app/build/
 local.properties
 .idea/
 *.iml
+
+# podepisovací klíč nikdy do repozitáře
+*.jks
+*.keystore
