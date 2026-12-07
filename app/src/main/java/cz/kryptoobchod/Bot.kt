@@ -12,6 +12,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.math.BigDecimal
 import java.math.RoundingMode
+import java.util.UUID
 
 /** Pravidla bota. */
 data class BotConfig(
@@ -56,15 +57,21 @@ data class BotPosition(
     val entryPrice: BigDecimal,
     val cost: BigDecimal,
     val openedAt: Long,
-    val stopOrderId: String? = null,   // stop loss ležící na burze
+    val stopOrderId: String? = null,   // stop loss ležící na burze (ID od burzy)
     val stopPrice: BigDecimal? = null,
+    val stopClientOid: String? = null, // naše vlastní ID stopu – podle něj ho bot pozná
+    val openedAtServer: Long = 0L,     // čas nákupu podle burzy (pro dohledání prodeje)
 ) {
+    val hasStop: Boolean get() = stopOrderId != null || stopClientOid != null
+
     fun toJson(): JSONObject = JSONObject()
         .put("symbol", symbol).put("base", base).put("quote", quote)
         .put("size", size.plain()).put("entry", entryPrice.plain())
         .put("cost", cost.plain()).put("openedAt", openedAt)
         .put("stopId", stopOrderId ?: JSONObject.NULL)
         .put("stopPrice", stopPrice?.plain() ?: JSONObject.NULL)
+        .put("stopCoid", stopClientOid ?: JSONObject.NULL)
+        .put("openedSrv", openedAtServer)
 
     companion object {
         fun fromJson(o: JSONObject) = BotPosition(
@@ -77,6 +84,8 @@ data class BotPosition(
             openedAt = o.optLong("openedAt"),
             stopOrderId = if (o.isNull("stopId")) null else o.optString("stopId").ifEmpty { null },
             stopPrice = o.dec("stopPrice"),
+            stopClientOid = if (o.isNull("stopCoid")) null else o.optString("stopCoid").ifEmpty { null },
+            openedAtServer = o.optLong("openedSrv"),
         )
     }
 }
@@ -138,6 +147,17 @@ object Bot {
     private var symbolsRegion = ""
     private val cooldowns = HashMap<String, Long>()
     private val stopRetryAt = HashMap<String, Long>() // po neúspěchu zkusit stop znovu nejdřív za 10 min
+    private var reconciled = false                    // úklid starých stop příkazů po spuštění
+    private var guardLoggedUntil = 0L
+
+    /** Pojistka: po tolika stop lossech za hodinu bot hodinu nic nekupuje. */
+    private const val GUARD_STOPS = 3
+    private const val GUARD_WINDOW_MS = 60 * 60_000L
+
+    /** Volá BotService při spuštění: při první kontrole se uklidí osiřelé stop příkazy. */
+    fun markStarted() {
+        reconciled = false
+    }
 
     var running by mutableStateOf(false)
     var config by mutableStateOf(BotConfig())
@@ -259,6 +279,15 @@ object Bot {
         return sb.toString()
     }
 
+    /** Smaže historii obchodů a součet výsledků (např. po chybných záznamech verze 1.1). */
+    fun clearTrades() {
+        trades = emptyList()
+        saveTrades()
+        realizedPnl = BigDecimal.ZERO
+        store?.putPlain("botPnl", "0")
+        addLog("Historie obchodů smazána.")
+    }
+
     fun logText(): String = log.joinToString("\n") { "${fmtTime(it.time)}  ${it.text}" }
 
     // ---------- Výběr gainers ----------
@@ -301,6 +330,12 @@ object Bot {
             gainers = computeGainers(tickers, symbolsCache, cfg)
             lastCheck = System.currentTimeMillis()
 
+            // 0) Po spuštění zrušit stop příkazy bota, které nepatří k žádné hlídané pozici
+            if (!reconciled) {
+                reconcileStops(api)
+                reconciled = true
+            }
+
             // 1) Pozice: každou zvlášť, aby chyba u jedné nezablokovala ostatní
             for (p in positions) {
                 try {
@@ -317,7 +352,13 @@ object Bot {
             }
 
             // 2) Nákupy: nejlepší gainers, které ještě nedržíme
-            if (positions.size < cfg.maxPositions) {
+            val guardUntil = stopGuardUntil()
+            if (guardUntil > System.currentTimeMillis()) {
+                if (guardLoggedUntil != guardUntil) {
+                    guardLoggedUntil = guardUntil
+                    addLog("Pojistka: $GUARD_STOPS stop lossy za hodinu – nové nákupy pozastaveny do ${fmtTime(guardUntil)}.")
+                }
+            } else if (positions.size < cfg.maxPositions) {
                 val now = System.currentTimeMillis()
                 val candidates = gainers.filter { g ->
                     positions.none { it.symbol == g.symbol } && (cooldowns[g.symbol] ?: 0L) < now
@@ -347,14 +388,60 @@ object Bot {
         }
     }
 
+    /** Do kdy platí pojistka po sérii stop lossů (0 = neplatí). */
+    private fun stopGuardUntil(): Long {
+        val now = System.currentTimeMillis()
+        val recent = trades.filter { it.reason.startsWith("stop loss") && it.closedAt > now - GUARD_WINDOW_MS }
+        if (recent.size < GUARD_STOPS) return 0L
+        return recent.maxOf { it.closedAt } + GUARD_WINDOW_MS
+    }
+
+    private suspend fun reconcileStops(api: KucoinApi) {
+        val mine = positions.mapNotNull { it.stopClientOid }.toSet()
+        val stray = api.activeStopOrders().filter { it.remark == BOT_STOP_REMARK && it.clientOid !in mine }
+        for (st in stray) {
+            try {
+                api.cancelStopOrder(st.id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                api.cancelStopByClientOid(st.clientOid, st.symbol)
+            }
+        }
+        if (stray.isNotEmpty()) addLog("Úklid: zrušeno ${stray.size} starých stop příkazů bota na burze.")
+    }
+
+    private suspend fun balanceOf(api: KucoinApi, currency: String, availableOnly: Boolean): BigDecimal =
+        api.accounts().filter { it.currency == currency }
+            .fold(BigDecimal.ZERO) { a, b -> a + if (availableOnly) b.available else b.balance }
+
+    private suspend fun cancelStop(api: KucoinApi, st: StopOrderInfo) {
+        try {
+            api.cancelStopByClientOid(st.clientOid, st.symbol)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            api.cancelStopOrder(st.id)
+        }
+    }
+
     private suspend fun handlePosition(api: KucoinApi, p0: BotPosition, tickers: Map<String, Ticker>, cfg: BotConfig) {
         var p = p0
-        // a) Spustil se mezitím stop loss na burze?
-        val stopId = p.stopOrderId
-        if (stopId != null && stopId !in api.activeStopOrderIds(p.symbol)) {
-            if (closeIfSoldOnExchange(api, p, "stop loss na burze")) return
-            addLog("${p.base}: stop loss na burze zmizel (zrušený ručně?) – zadávám ho znovu.")
-            p = replacePosition(p.copy(stopOrderId = null, stopPrice = null))
+        // a) Stop příkazy na burze pro tento pár
+        val stops = api.activeStopOrders(p.symbol).filter { it.remark == BOT_STOP_REMARK }
+        val myStop = p.stopClientOid?.let { c -> stops.firstOrNull { it.clientOid == c } }
+        // Starší nebo zdvojené stopy bota (i z verze 1.1, kterou bot nepoznal) zrušíme
+        for (st in stops) if (st != myStop) cancelStop(api, st)
+
+        if (p.hasStop && myStop == null) {
+            // Náš stop už nečeká. Prodal se coin opravdu? Rozhoduje zůstatek na účtu.
+            val held = balanceOf(api, p.base, availableOnly = false)
+            if (held < p.size.multiply(BigDecimal("0.5"))) {
+                closeFromFills(api, p, "stop loss na burze")
+                return
+            }
+            p = replacePosition(p.copy(stopOrderId = null, stopPrice = null, stopClientOid = null))
+            stopRetryAt.remove(p.symbol) // coin je na účtu bez ochrany – stop zadat hned
         }
 
         // b) Take profit / záložní stop loss z telefonu
@@ -371,11 +458,11 @@ object Bot {
             }
         }
 
-        // c) Pozice bez stopu na burze (starší nákupy nebo když zadání selhalo) – doplníme
-        if (p.stopOrderId == null) placeStop(api, p)
+        // c) Pozice bez stopu na burze – doplníme
+        if (!p.hasStop) placeStop(api, p)
     }
 
-    /** Zadá stop loss na burzu. Při chybě jen zapíše do deníku a zkusí to při další kontrole. */
+    /** Zadá stop loss na burzu. Při chybě jen zapíše do deníku a zkusí to znovu za 10 min. */
     private suspend fun placeStop(api: KucoinApi, p: BotPosition) {
         val info = symbolsCache[p.symbol] ?: return
         if ((stopRetryAt[p.symbol] ?: 0L) > System.currentTimeMillis()) return
@@ -383,15 +470,16 @@ object Bot {
         val stopPrice = p.entryPrice
             .multiply(BigDecimal.ONE - config.stopLossPct.movePointLeft(2))
             .roundDown(info.priceIncrement)
-        val avail = api.accounts().filter { it.currency == p.base }.fold(BigDecimal.ZERO) { a, b -> a + b.available }
+        val avail = balanceOf(api, p.base, availableOnly = true)
         val size = p.size.min(avail).roundDown(info.baseIncrement)
         if (stopPrice.signum() <= 0 || size.signum() <= 0 || size < info.baseMinSize) {
             addLog("${p.base}: stop loss na burzu nejde zadat (volných ${fmt(avail)}).", dedupe = true)
             return
         }
+        val coid = "botsl" + UUID.randomUUID().toString().replace("-", "").take(30)
         try {
-            val id = api.placeStopLoss(p.symbol, size.plain(), stopPrice.plain())
-            replacePosition(p.copy(stopOrderId = id, stopPrice = stopPrice))
+            val id = api.placeStopLoss(p.symbol, size.plain(), stopPrice.plain(), coid)
+            replacePosition(p.copy(stopOrderId = id.ifEmpty { null }, stopPrice = stopPrice, stopClientOid = coid))
             stopRetryAt.remove(p.symbol)
             addLog("${p.base}: stop loss na burze @ ${fmt(stopPrice)}")
         } catch (e: CancellationException) {
@@ -402,19 +490,56 @@ object Bot {
     }
 
     /**
-     * Zjistí z historie obchodů, jestli už coin prodal někdo jiný (stop na burze, ručně).
-     * Pokud ano, zapíše obchod a pozici odebere.
+     * Coin už prodal někdo jiný (stop na burze). Výsledek dohledá v historii obchodů –
+     * počítá jen prodeje PO nákupu této pozice a nejvýš její množství.
      */
-    private suspend fun closeIfSoldOnExchange(api: KucoinApi, p: BotPosition, reason: String): Boolean {
-        val since = p.openedAt - 5 * 60_000L
-        val sells = api.fills(p.symbol).filter { it.side == "sell" && it.createdAt >= since }
-        val sold = sells.fold(BigDecimal.ZERO) { a, f -> a + (f.size ?: BigDecimal.ZERO) }
-        if (sold < p.size.multiply(BigDecimal("0.9"))) return false
-        val funds = sells.fold(BigDecimal.ZERO) { a, f -> a + (f.funds ?: BigDecimal.ZERO) }
-        val fees = sells.filter { it.feeCurrency == p.quote }.fold(BigDecimal.ZERO) { a, f -> a + (f.fee ?: BigDecimal.ZERO) }
-        val exit = if (sold.signum() > 0) funds.divide(sold, 12, RoundingMode.HALF_UP) else null
-        finishTrade(p, reason, funds - fees, exit)
-        return true
+    private suspend fun closeFromFills(api: KucoinApi, p: BotPosition, reason: String) {
+        val since = if (p.openedAtServer > 0) p.openedAtServer else p.openedAt
+        val sells = try {
+            api.fills(p.symbol).filter { it.side == "sell" && it.createdAt > since }.sortedBy { it.createdAt }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            emptyList()
+        }
+        var remaining = p.size
+        var sold = BigDecimal.ZERO
+        var funds = BigDecimal.ZERO
+        for (f in sells) {
+            val sz = f.size ?: continue
+            if (remaining.signum() <= 0 || sz.signum() <= 0) break
+            val take = sz.min(remaining)
+            val ratio = take.divide(sz, 12, RoundingMode.HALF_UP)
+            var part = (f.funds ?: BigDecimal.ZERO).multiply(ratio)
+            if (f.feeCurrency == p.quote) part -= (f.fee ?: BigDecimal.ZERO).multiply(ratio)
+            funds += part
+            sold += take
+            remaining -= take
+        }
+        if (sold < p.size.multiply(BigDecimal("0.9"))) {
+            finishTrade(p, reason, null, null) // prodáno, ale výsledek nejde spolehlivě zjistit
+        } else {
+            finishTrade(p, reason, funds, funds.divide(sold, 12, RoundingMode.HALF_UP))
+        }
+    }
+
+    /** Počká, až burza příkaz dokončí (až ~9 s), a vrátí jeho výsledek. */
+    private suspend fun waitDetail(api: KucoinApi, orderId: String, symbol: String): OrderDetail? {
+        if (orderId.isEmpty()) return null
+        var last: OrderDetail? = null
+        for (wait in longArrayOf(1000, 1500, 2500, 4000)) {
+            delay(wait)
+            try {
+                val d = api.orderDetail(orderId, symbol)
+                last = d
+                if (!d.active && d.dealSize.signum() > 0) return d
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // zkusíme znovu
+            }
+        }
+        return last
     }
 
     private suspend fun buyInternal(api: KucoinApi, g: Ticker): Boolean {
@@ -427,15 +552,7 @@ object Bot {
         val orderId = api.placeOrder(
             PreparedOrder(g.symbol, "buy", "market", size = null, funds = funds.plain(), price = null, summary = "", warning = null)
         )
-        // Zjistíme, kolik se skutečně koupilo
-        val detail = try {
-            delay(1500)
-            api.orderDetail(orderId, g.symbol)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            null
-        }
+        val detail = waitDetail(api, orderId, g.symbol)
         val last = g.last ?: BigDecimal.ONE
         val size = detail?.dealSize?.takeIf { it.signum() > 0 }
             ?: funds.divide(last, 12, RoundingMode.DOWN).roundDown(info.baseIncrement)
@@ -445,7 +562,10 @@ object Bot {
             return false
         }
         val entry = cost.divide(size, 12, RoundingMode.HALF_UP)
-        val pos = BotPosition(g.symbol, info.base, info.quote, size, entry, cost, System.currentTimeMillis())
+        val pos = BotPosition(
+            g.symbol, info.base, info.quote, size, entry, cost, System.currentTimeMillis(),
+            openedAtServer = detail?.createdAt ?: 0L,
+        )
         positions = positions + pos
         savePositions()
         addLog("KOUPENO ${info.base} za ${fmt(cost)} ${info.quote} @ ${fmt(entry)} (24 h ${fmtPct(g.changeRate)})")
@@ -460,42 +580,45 @@ object Bot {
             removePosition(p)
             return
         }
-        // Nejdřív zrušit stop na burze, jinak by mohl prodat podruhé
-        val stopId = p.stopOrderId
-        if (stopId != null) {
-            try {
-                api.cancelStopOrder(stopId)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                // Stop se možná právě spustil – ověříme
-                if (closeIfSoldOnExchange(api, p, "stop loss na burze")) return
+        // Nejdřív zrušit všechny stopy bota na tomto páru, jinak by prodaly podruhé nebo blokovaly coiny
+        val stops = api.activeStopOrders(p.symbol).filter { it.remark == BOT_STOP_REMARK }
+        for (st in stops) cancelStop(api, st)
+        if (p.hasStop && stops.none { it.clientOid == p.stopClientOid }) {
+            // Náš stop už nečekal – mohl se právě spustit
+            val held = balanceOf(api, p.base, availableOnly = false)
+            if (held < p.size.multiply(BigDecimal("0.5"))) {
+                closeFromFills(api, p, "stop loss na burze")
+                return
             }
-            delay(500)
         }
-        val avail = api.accounts().filter { it.currency == p.base }
-            .fold(BigDecimal.ZERO) { a, b -> a + b.available }
+        // Počkat, až se coiny po zrušení stopu uvolní
+        var avail = BigDecimal.ZERO
+        for (attempt in 0 until 4) {
+            if (attempt > 0 || stops.isNotEmpty()) delay(750)
+            avail = balanceOf(api, p.base, availableOnly = true)
+            if (avail >= p.size.multiply(BigDecimal("0.98"))) break
+        }
         val size = p.size.min(avail).roundDown(info.baseIncrement)
         if (size.signum() == 0 || size < info.baseMinSize) {
-            delay(2000)
-            if (closeIfSoldOnExchange(api, p, "stop loss na burze")) return
-            addLog("${p.base}: na účtu není dost k prodeji (${fmt(avail)}) – pozice odebrána.")
-            removePosition(p)
+            val held = balanceOf(api, p.base, availableOnly = false)
+            if (held < p.size.multiply(BigDecimal("0.5"))) {
+                closeFromFills(api, p, "stop loss na burze")
+            } else {
+                // Coiny tu jsou, jen zablokované – pozici NEODEBÍRÁME, zkusí se to znovu
+                addLog("${p.base}: coiny jsou zatím blokované (volných ${fmt(avail)}), prodej zkusím znovu.", dedupe = true)
+                replacePosition(p.copy(stopOrderId = null, stopPrice = null, stopClientOid = null))
+            }
             return
         }
         val orderId = api.placeOrder(
             PreparedOrder(p.symbol, "sell", "market", size = size.plain(), funds = null, price = null, summary = "", warning = null)
         )
-        val detail = try {
-            delay(1500)
-            api.orderDetail(orderId, p.symbol)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            null
-        }
+        val detail = waitDetail(api, orderId, p.symbol)
         val proceeds = detail?.dealFunds?.takeIf { it.signum() > 0 }
         val exit = detail?.dealSize?.takeIf { it.signum() > 0 }?.let { proceeds?.divide(it, 12, RoundingMode.HALF_UP) }
+        if (size < p.size.multiply(BigDecimal("0.98"))) {
+            addLog("${p.base}: prodáno jen ${fmt(size)} z ${fmt(p.size)} – zbytek zkontroluj v KuCoinu.")
+        }
         finishTrade(p, reason, proceeds, exit)
     }
 
@@ -566,15 +689,13 @@ object Bot {
         init(context)
         val s = store ?: return@withLock
         val p = positions.firstOrNull { it.symbol == p0.symbol } ?: return@withLock
-        val stopId = p.stopOrderId
-        if (stopId != null) {
-            try {
-                createApi(s).cancelStopOrder(stopId)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                addLog("${p.base}: stop loss na burze se nepodařilo zrušit – zkontroluj ho v KuCoinu.")
-            }
+        try {
+            val api = createApi(s)
+            api.activeStopOrders(p.symbol).filter { it.remark == BOT_STOP_REMARK }.forEach { cancelStop(api, it) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            addLog("${p.base}: stop loss na burze se nepodařilo zrušit – zkontroluj ho v KuCoinu.")
         }
         removePosition(p)
         addLog("Pozice ${p.base} odebrána z hlídání (bez prodeje).")

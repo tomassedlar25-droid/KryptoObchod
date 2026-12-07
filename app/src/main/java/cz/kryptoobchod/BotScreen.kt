@@ -166,10 +166,10 @@ fun BotScreen(vm: MainViewModel) {
                         style = MaterialTheme.typography.bodySmall, color = Color.Gray,
                     )
                     Text(
-                        if (p.stopOrderId != null) "✔ Stop loss leží na burze @ ${fmt(p.stopPrice)}"
+                        if (p.hasStop) "✔ Stop loss leží na burze @ ${fmt(p.stopPrice)}"
                         else "⚠ Stop loss na burze zatím není – hlídá jen telefon",
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (p.stopOrderId != null) BuyGreen else SellRed,
+                        color = if (p.hasStop) BuyGreen else SellRed,
                     )
                     Row {
                         TextButton(onClick = { vm.botSellNow(p) }, enabled = !vm.busy) { Text("Prodat hned", color = SellRed) }

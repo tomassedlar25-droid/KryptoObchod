@@ -20,9 +20,20 @@ import javax.crypto.spec.SecretKeySpec
 
 class KucoinException(message: String) : Exception(message)
 
+/** Poznámka, kterou bot dává svým stop příkazům, aby je odlišil od tvých. */
+const val BOT_STOP_REMARK = "bot-sl"
+
 data class Credentials(val key: String, val secret: String, val passphrase: String)
 
-data class OrderDetail(val dealSize: BigDecimal, val dealFunds: BigDecimal)
+data class OrderDetail(
+    val dealSize: BigDecimal,
+    val dealFunds: BigDecimal,
+    val active: Boolean = false,
+    val createdAt: Long = 0L,
+)
+
+/** Stop příkaz, který na burze čeká na spuštění. */
+data class StopOrderInfo(val id: String, val clientOid: String, val symbol: String, val remark: String)
 
 /**
  * Klient pro KuCoin REST API (spot).
@@ -188,6 +199,8 @@ class KucoinApi(private val baseUrl: String, private val creds: Credentials?) {
         return OrderDetail(
             dealSize = o.dec("dealSize") ?: BigDecimal.ZERO,
             dealFunds = o.dec("dealFunds") ?: BigDecimal.ZERO,
+            active = o.optBoolean("active", false),
+            createdAt = o.optLong("createdAt"),
         )
     }
 
@@ -215,10 +228,13 @@ class KucoinApi(private val baseUrl: String, private val creds: Credentials?) {
 
     // ---------- Stop příkazy (leží na burze, fungují i s vypnutým telefonem) ----------
 
-    /** Zadá na burze tržní prodej, který se spustí, když cena klesne na [stopPrice] nebo níž. */
-    suspend fun placeStopLoss(symbol: String, size: String, stopPrice: String): String {
+    /**
+     * Zadá na burze tržní prodej, který se spustí, když cena klesne na [stopPrice] nebo níž.
+     * [clientOid] si určuje bot sám – podle něj stop později pozná (ID od burzy v seznamu nesedí).
+     */
+    suspend fun placeStopLoss(symbol: String, size: String, stopPrice: String, clientOid: String): String {
         val body = JSONObject()
-            .put("clientOid", UUID.randomUUID().toString().replace("-", ""))
+            .put("clientOid", clientOid)
             .put("side", "sell")
             .put("symbol", symbol)
             .put("type", "market")
@@ -226,21 +242,40 @@ class KucoinApi(private val baseUrl: String, private val creds: Credentials?) {
             .put("stopPrice", stopPrice)
             .put("size", size)
             .put("tradeType", "TRADE")
-            .put("remark", "bot-sl")
+            .put("remark", BOT_STOP_REMARK)
         val data = call("POST", "/api/v1/stop-order", body, auth = true) as? JSONObject
-        return data?.optString("orderId").orEmpty().ifEmpty { throw KucoinException("Burza nevrátila ID stop příkazu.") }
+        return data?.optString("orderId").orEmpty()
+    }
+
+    suspend fun cancelStopByClientOid(clientOid: String, symbol: String) {
+        call("DELETE", "/api/v1/stop-order/cancelOrderByClientOid?clientOid=${enc(clientOid)}&symbol=${enc(symbol)}", auth = true)
     }
 
     suspend fun cancelStopOrder(orderId: String) {
         call("DELETE", "/api/v1/stop-order/${enc(orderId)}", auth = true)
     }
 
-    /** ID stop příkazů pro daný pár, které se ještě nespustily. */
-    suspend fun activeStopOrderIds(symbol: String): Set<String> {
-        val data = call("GET", "/api/v1/stop-order?symbol=${enc(symbol)}&pageSize=50", auth = true) as? JSONObject
-            ?: return emptySet()
-        val arr = data.optJSONArray("items") ?: return emptySet()
-        return (0 until arr.length()).map { arr.getJSONObject(it).optString("id") }.toSet()
+    /** Stop příkazy, které se ještě nespustily (pro jeden pár, nebo všechny). */
+    suspend fun activeStopOrders(symbol: String? = null): List<StopOrderInfo> {
+        val result = ArrayList<StopOrderInfo>()
+        var page = 1
+        while (page <= 5) {
+            val q = (if (symbol != null) "symbol=${enc(symbol)}&" else "") + "pageSize=50&currentPage=$page"
+            val data = call("GET", "/api/v1/stop-order?$q", auth = true) as? JSONObject ?: break
+            val arr = data.optJSONArray("items") ?: break
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                result += StopOrderInfo(
+                    id = o.optString("id"),
+                    clientOid = o.optString("clientOid"),
+                    symbol = o.optString("symbol"),
+                    remark = o.optString("remark"),
+                )
+            }
+            if (page >= data.optInt("totalPage", 1)) break
+            page++
+        }
+        return result
     }
 
     suspend fun fills(symbol: String): List<Fill> {

@@ -21,7 +21,8 @@ Každých 30 sekund:
 2. Hlídá své pozice. Prodá při **zisku +10 %** nebo při **ztrátě −5 %** od nákupní ceny.
 3. Pokud drží méně než **3 coiny** a máš dost peněz, koupí za **10 USD** nejlepší gainer, který ještě nemá.
 4. Po prodeji 6 hodin tentýž coin znovu nekupuje, aby se nezacyklil v ztrátách.
-5. Hned po nákupu zadá **stop loss přímo na burzu KuCoin**. Ten prodá i tehdy, když je telefon vypnutý. U každé pozice v záložce Bot vidíš, jestli stop na burze leží (✔) nebo ne (⚠).
+5. Po 3 stop lossech za hodinu na hodinu přestane nakupovat (pojistka).
+6. Hned po nákupu zadá **stop loss přímo na burzu KuCoin**. Ten prodá i tehdy, když je telefon vypnutý. U každé pozice v záložce Bot vidíš, jestli stop na burze leží (✔) nebo ne (⚠).
 
 Uzavřené obchody najdeš v záložce **Obchody** (souhrn, úspěšnost, tlačítko „Sdílet obchody (CSV)"). Deník jde sdílet tlačítkem „Sdílet".
 

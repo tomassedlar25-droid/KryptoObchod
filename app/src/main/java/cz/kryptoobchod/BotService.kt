@@ -61,6 +61,7 @@ class BotService : Service() {
         )
         if (job == null) {
             Bot.init(this)
+            Bot.markStarted()
             Bot.running = true
             Bot.addLog("Bot spuštěn")
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
