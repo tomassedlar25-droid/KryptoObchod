@@ -17,16 +17,19 @@ Android aplikace pro ruční obchodování na burze KuCoin (spot).
 ## Jak funguje bot
 
 Každých 30 sekund:
-1. Sestaví **top 10 gainers**: páry proti zvolené měně (USDT / USDC / EUR), které za 24 h nejvíc vzrostly a mají objem aspoň 1 mil. Vynechá stablecoiny a pákové tokeny (BTC3L apod.).
+1. Sestaví **top 20 gainers** (počet změníš v pravidlech, max. 100): páry proti zvolené měně (USDT / USDC / EUR), které za 24 h nejvíc vzrostly a mají objem aspoň 1 mil. Vynechá stablecoiny a pákové tokeny (BTC3L apod.).
 2. Hlídá své pozice. Prodá při **zisku +10 %** nebo při **ztrátě −5 %** od nákupní ceny.
 3. Pokud drží méně než **3 coiny** a máš dost peněz, koupí za **10 USD** nejlepší gainer, který ještě nemá.
 4. Po prodeji 6 hodin tentýž coin znovu nekupuje, aby se nezacyklil v ztrátách.
+5. Hned po nákupu zadá **stop loss přímo na burzu KuCoin**. Ten prodá i tehdy, když je telefon vypnutý. U každé pozice v záložce Bot vidíš, jestli stop na burze leží (✔) nebo ne (⚠).
+
+Uzavřené obchody najdeš v záložce **Obchody** (souhrn, úspěšnost, tlačítko „Sdílet obchody (CSV)"). Deník jde sdílet tlačítkem „Sdílet".
 
 Pravidla změníš v záložce Bot, když je bot zastavený.
 
 **Důležité:**
 - Bot běží jako služba s trvalým oznámením, takže pracuje i se zhasnutou obrazovkou. **Vypni pro aplikaci optimalizaci baterie** (tlačítko je v záložce Bot), jinak ho systém může uspat.
-- Když je telefon vypnutý, bez internetu nebo bot zastavený, **nikdo pozice nehlídá a stop loss se neprovede.** Coiny z gainers umí spadnout o desítky procent během pár minut.
+- Když je telefon vypnutý, bez internetu nebo bot zastavený, **stop loss na burze dál platí, ale take profit (+10 %) se neprovede.** Coiny z gainers umí spadnout o desítky procent během pár minut.
 - Stop loss se kontroluje každých 30 s tržním příkazem, takže skutečná ztráta může být i větší než 5 %.
 - Bot hlídá jen coiny, které sám koupil. Na tvé ostatní zůstatky nesahá.
 - Po restartu telefonu se bot nespustí sám, musíš ho znovu zapnout.

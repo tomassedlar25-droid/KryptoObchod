@@ -32,9 +32,11 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
 
       - name: Přejmenovat APK
+        if: github.ref == 'refs/heads/main'
         run: cp app/build/outputs/apk/debug/app-debug.apk KryptoObchod.apk
 
       - name: Zveřejnit ke stažení (Releases)
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ github.run_number }}

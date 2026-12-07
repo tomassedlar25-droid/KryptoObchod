@@ -252,6 +252,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         refreshBalances()
     }
 
+    fun botForget(p: BotPosition) = launchSafe(showBusy = true) {
+        Bot.forgetPosition(getApplication(), p)
+    }
+
     // ---------- Nastavení ----------
 
     fun saveKeys(key: String, secret: String, pass: String) {

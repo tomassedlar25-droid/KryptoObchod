@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.AccountBox
+import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
@@ -92,6 +93,11 @@ fun AppRoot(vm: MainViewModel) {
                         label = { Text("Bot") },
                     )
                     NavigationBarItem(
+                        selected = tab == 4, onClick = { tab = 4 },
+                        icon = { Icon(Icons.Filled.DateRange, contentDescription = null) },
+                        label = { Text("Obchody") },
+                    )
+                    NavigationBarItem(
                         selected = tab == 2, onClick = { tab = 2 },
                         icon = { Icon(Icons.Filled.AccountBox, contentDescription = null) },
                         label = { Text("Portfolio") },
@@ -108,6 +114,7 @@ fun AppRoot(vm: MainViewModel) {
                 when (tab) {
                     0 -> MarketsScreen(vm, onOpenSettings = { tab = 3 })
                     1 -> BotScreen(vm)
+                    4 -> TradesScreen()
                     2 -> PortfolioScreen(vm, onOpenSettings = { tab = 3 })
                     else -> SettingsScreen(vm)
                 }

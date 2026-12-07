@@ -99,6 +99,13 @@ fun BotScreen(vm: MainViewModel) {
                     "Uzavřené obchody celkem: ${if (pnl.signum() >= 0) "+" else ""}${fmt(pnl)} ${cfg.quote}",
                     color = if (pnl.signum() >= 0) BuyGreen else SellRed,
                 )
+                val open = Bot.unrealizedPnl
+                if (open != null && Bot.positions.isNotEmpty()) {
+                    Text(
+                        "Otevřené pozice teď: ${if (open.signum() >= 0) "+" else ""}${fmt(open)} ${cfg.quote}",
+                        color = if (open.signum() >= 0) BuyGreen else SellRed,
+                    )
+                }
                 if (Bot.running) {
                     Button(
                         onClick = { BotService.stop(context) },
@@ -158,9 +165,15 @@ fun BotScreen(vm: MainViewModel) {
                             "nebo ${fmt(p.entryPrice.multiply(BigDecimal.ONE - cfg.stopLossPct.movePointLeft(2)))}",
                         style = MaterialTheme.typography.bodySmall, color = Color.Gray,
                     )
+                    Text(
+                        if (p.stopOrderId != null) "✔ Stop loss leží na burze @ ${fmt(p.stopPrice)}"
+                        else "⚠ Stop loss na burze zatím není – hlídá jen telefon",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (p.stopOrderId != null) BuyGreen else SellRed,
+                    )
                     Row {
                         TextButton(onClick = { vm.botSellNow(p) }, enabled = !vm.busy) { Text("Prodat hned", color = SellRed) }
-                        TextButton(onClick = { Bot.forgetPosition(p) }) { Text("Přestat hlídat", color = Color.Gray) }
+                        TextButton(onClick = { vm.botForget(p) }, enabled = !vm.busy) { Text("Přestat hlídat", color = Color.Gray) }
                     }
                 }
             }
@@ -202,7 +215,12 @@ fun BotScreen(vm: MainViewModel) {
         HorizontalDivider(color = Color(0x22FFFFFF))
 
         // --- Deník ---
-        Text("Deník bota", style = MaterialTheme.typography.titleMedium)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Deník bota", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            TextButton(onClick = { shareText(context, "Deník bota", Bot.logText()) }, enabled = Bot.log.isNotEmpty()) {
+                Text("Sdílet")
+            }
+        }
         if (Bot.log.isEmpty()) Text("Zatím prázdný.", color = Color.Gray)
         Bot.log.take(40).forEach { e ->
             Row {
@@ -280,7 +298,7 @@ private fun RulesEditor(cfg: BotConfig, enabled: Boolean, onSave: (BotConfig) ->
             val v = minVolM.toDec()
             val c = cooldown.trim().toIntOrNull()
             if (a == null || t == null || s == null || m == null || n == null || v == null || c == null ||
-                a.signum() <= 0 || t.signum() <= 0 || s.signum() <= 0 || m !in 1..20 || n !in 1..50 || v.signum() < 0 || c < 0
+                a.signum() <= 0 || t.signum() <= 0 || s.signum() <= 0 || m !in 1..20 || n !in 1..100 || v.signum() < 0 || c < 0
             ) {
                 onError("Zkontroluj pravidla – všechna pole musí být kladná čísla.")
             } else {

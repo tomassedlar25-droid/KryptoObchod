@@ -213,6 +213,36 @@ class KucoinApi(private val baseUrl: String, private val creds: Credentials?) {
         call("DELETE", "/api/v1/hf/orders/${enc(orderId)}?symbol=${enc(symbol)}", auth = true)
     }
 
+    // ---------- Stop příkazy (leží na burze, fungují i s vypnutým telefonem) ----------
+
+    /** Zadá na burze tržní prodej, který se spustí, když cena klesne na [stopPrice] nebo níž. */
+    suspend fun placeStopLoss(symbol: String, size: String, stopPrice: String): String {
+        val body = JSONObject()
+            .put("clientOid", UUID.randomUUID().toString().replace("-", ""))
+            .put("side", "sell")
+            .put("symbol", symbol)
+            .put("type", "market")
+            .put("stop", "loss")
+            .put("stopPrice", stopPrice)
+            .put("size", size)
+            .put("tradeType", "TRADE")
+            .put("remark", "bot-sl")
+        val data = call("POST", "/api/v1/stop-order", body, auth = true) as? JSONObject
+        return data?.optString("orderId").orEmpty().ifEmpty { throw KucoinException("Burza nevrátila ID stop příkazu.") }
+    }
+
+    suspend fun cancelStopOrder(orderId: String) {
+        call("DELETE", "/api/v1/stop-order/${enc(orderId)}", auth = true)
+    }
+
+    /** ID stop příkazů pro daný pár, které se ještě nespustily. */
+    suspend fun activeStopOrderIds(symbol: String): Set<String> {
+        val data = call("GET", "/api/v1/stop-order?symbol=${enc(symbol)}&pageSize=50", auth = true) as? JSONObject
+            ?: return emptySet()
+        val arr = data.optJSONArray("items") ?: return emptySet()
+        return (0 until arr.length()).map { arr.getJSONObject(it).optString("id") }.toSet()
+    }
+
     suspend fun fills(symbol: String): List<Fill> {
         val data = call("GET", "/api/v1/hf/fills?symbol=${enc(symbol)}&limit=20", auth = true) as? JSONObject
             ?: return emptyList()

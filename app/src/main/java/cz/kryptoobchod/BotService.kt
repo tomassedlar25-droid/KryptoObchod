@@ -97,7 +97,9 @@ class BotService : Service() {
 
     private fun updateNotification() {
         val cfg = Bot.config
-        val text = "Pozice ${Bot.positions.size}/${cfg.maxPositions} · výsledek ${fmt(Bot.realizedPnl)} ${cfg.quote} · " +
+        val open = Bot.unrealizedPnl?.let { (if (it.signum() >= 0) "+" else "") + fmt(it) } ?: "–"
+        val closed = (if (Bot.realizedPnl.signum() > 0) "+" else "") + fmt(Bot.realizedPnl)
+        val text = "Pozice ${Bot.positions.size}/${cfg.maxPositions} · otevřené $open · uzavřené $closed ${cfg.quote} · " +
             "kontrola ${fmtTime(Bot.lastCheck)}"
         getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(text))
     }
